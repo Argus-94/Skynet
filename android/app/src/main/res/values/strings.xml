@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skynet</string>
+    <string name="dock_selection">Выбрано элементов: %1$s · %2$s</string>
+    <string name="lsposed_module_description">Расширение демонстрации экрана на уровне системной платформы для Root-режима Skynet.</string>
+    <string name="accessibility_service_label">Skynet — помощник управления</string>
+    <string name="accessibility_service_description">Служба выполняет на устройстве действия, возвращаемые моделью Skydive, включая нажатия, длительные нажатия, свайпы, переход назад/на главный экран и ввод текста, а также действия ИИ по управлению устройством.</string>
+</resources>

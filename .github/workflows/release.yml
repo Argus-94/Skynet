@@ -1,0 +1,278 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        description: Existing draft ID containing only the locally signed APK (empty for build only)
+        type: string
+      apk_sha256:
+        description: SHA-256 from local sign and APK verification
+        type: string
+      browser_login:
+        description: Required true to publish with the pinned Codex browser + loopback Android login (unit tests and CI only; no live-device claim)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Build offline or check the pinned browser OAuth login before publication
+        env:
+          DRAFT_ID: ${{ inputs.draft_id }}
+        run: |
+          if [[ -n "$DRAFT_ID" ]]; then
+            python3 -B scripts/release/android_login.py build
+          else
+            scripts/release/android.sh build
+          fi
+      - run: python3 -B -m unittest discover -s scripts/release
+
+  cli:
+    name: CLI (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            features: ios
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            features: ios
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            features: ""
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore original notice bytes from HEAD on Windows
+        if: runner.os == 'Windows'
+        run: python -B scripts/release/notices.py --restore
+
+      - name: Install system dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libopus-dev libasound2-dev libudev-dev
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install opus pkg-config
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Exercise release archives with the runner's tar
+        if: runner.os != 'Windows'
+        run: python3 -B -m unittest discover -s scripts/release -p test_notices.py
+
+      - name: Build skyphone CLI (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          FEATURE_FLAGS=""
+          if [ -n "${{ matrix.features }}" ]; then
+            FEATURE_FLAGS="--features ${{ matrix.features }}"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }} $FEATURE_FLAGS
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          cp "target/${{ matrix.target }}/release/skyphone" dist/
+          cp -R LICENSE LICENSES README.md dist/
+          scripts/release/archive.sh "skyphone-${VERSION}-${{ matrix.target }}.tar.gz" dist skyphone LICENSE LICENSES README.md
+          python3 scripts/release/notices.py "skyphone-${VERSION}-${{ matrix.target }}.tar.gz"
+
+      - name: Build skyphone CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $zip = "skyphone-$version-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/skyphone.exe", "LICENSE", "LICENSES", "README.md" -DestinationPath $zip -Force
+          python scripts/release/notices.py "$zip"
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.name }}
+          path: |
+            skyphone-*.tar.gz
+            skyphone-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  desktop:
+    name: Desktop App (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore original notice bytes from HEAD on Windows
+        if: runner.os == 'Windows'
+        run: python -B scripts/release/notices.py --restore
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend tooling and build UI assets
+        working-directory: app
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install opus pkg-config
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+          key: desktop-${{ matrix.target }}
+
+      - name: Check Tauri backend tests (macOS arm64)
+        if: matrix.name == 'macos-arm64'
+        working-directory: app/src-tauri
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build Tauri desktop bundles
+        working-directory: app
+        run: npx tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Archive macOS .app.tar.gz
+        if: runner.os == 'macOS'
+        run: |
+          BUNDLE_DIR="app/src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          APP_NAME="$(find "$BUNDLE_DIR" -maxdepth 1 -name '*.app' -exec basename {} \; | head -n 1)"
+          VERSION="$(node -p "require('./app/src-tauri/tauri.conf.json').version")"
+          ARCH="aarch64"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            ARCH="x64"
+          fi
+          scripts/release/archive.sh "$BUNDLE_DIR/skyphone_${VERSION}_${ARCH}.app.tar.gz" "$BUNDLE_DIR" "$APP_NAME"
+          python3 scripts/release/notices.py "$BUNDLE_DIR/*.app.tar.gz" "${BUNDLE_DIR%/macos}/dmg/*.dmg"
+
+      - name: Verify Windows installer notices
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundle = "app/src-tauri/target/${{ matrix.target }}/release/bundle"
+          python scripts/release/notices.py "$bundle/msi/*.msi" "$bundle/nsis/*.exe"
+
+      - name: Upload macOS bundles
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.name }}
+          path: |
+            app/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            app/src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Windows installers
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.name }}
+          path: |
+            app/src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            app/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Verify signed APK and publish complete draft
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && inputs.draft_id != ''
+    needs: [tests, android, cli, desktop]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;36.0.0"
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-raw
+      - name: Check every file before making the draft public
+        env:
+          ANDROID_BROWSER_LOGIN: ${{ inputs.browser_login }}
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          APK_SHA256: ${{ inputs.apk_sha256 }}
+        run: python3 -B scripts/release/publish.py

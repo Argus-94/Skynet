@@ -1,0 +1,855 @@
+package com.skyphone.overlay
+
+import com.skyphone.overlay.capture.ScreenGeometry
+import com.skyphone.overlay.input.AppLauncher
+import com.skyphone.overlay.input.CommandExecutor
+import com.skyphone.overlay.input.InputBackend
+import com.skyphone.overlay.input.InputStatus
+import com.skyphone.overlay.input.ScreenBounds
+import com.skyphone.overlay.input.ScrollFrame
+import com.skyphone.overlay.input.ScrollSample
+import com.skyphone.overlay.marks.MarkProtocol
+import com.skyphone.overlay.marks.MarkStream
+import com.skyphone.overlay.net.SkydiveApi
+import com.skyphone.overlay.webrtc.RemoteCommandUpdate
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CommandExecutorTest {
+
+    private class FakeBackend : InputBackend {
+        var tapResult = true
+        var swipeResult = true
+        var onSwipe: () -> Unit = {}
+        var globalResult = true
+        var textStatus: String = InputStatus.ACTION_SET_TEXT
+        var enterStatus: String = InputStatus.NODE_IME_ENTER
+        var backspaceStatus: String = InputStatus.NODE_SET_TEXT
+        var keyCodeResult = true
+        var hotkeyStatus: String = InputStatus.IME_CONTEXT_MENU
+        var tapTextStatus: String = InputStatus.NODE_ACTION_CLICK
+        var keyboardTopPx: Float? = null
+        var lastAvoid: ScreenBounds? = null
+        val calls = mutableListOf<String>()
+
+        override suspend fun tap(x: Float, y: Float, durationMs: Long): Boolean {
+            calls.add("tap(${x.toInt()},${y.toInt()},$durationMs)")
+            return tapResult
+        }
+
+        override suspend fun tapText(query: String, avoid: ScreenBounds?): String {
+            lastAvoid = avoid
+            calls.add("tapText($query)")
+            return tapTextStatus
+        }
+
+        override fun keyboardTop(): Float? = keyboardTopPx
+
+        override suspend fun swipe(points: List<Pair<Float, Float>>, durationMs: Long): Boolean {
+            calls.add("swipe(${points.size},$durationMs)")
+            onSwipe()
+            return swipeResult
+        }
+
+        override suspend fun pinch(cx: Float, cy: Float, startHalfSpan: Float, endHalfSpan: Float, durationMs: Long): Boolean {
+            calls.add("pinch")
+            return true
+        }
+
+        override suspend fun globalBack(): Boolean { calls.add("back"); return globalResult }
+        override suspend fun globalHome(): Boolean { calls.add("home"); return globalResult }
+        override suspend fun globalRecents(): Boolean { calls.add("recents"); return globalResult }
+        override suspend fun globalNotifications(): Boolean { calls.add("notifications"); return globalResult }
+        override suspend fun typeText(text: String): String { calls.add("text(${text.length})"); return textStatus }
+        override suspend fun pressEnter(): String { calls.add("enter"); return enterStatus }
+        override suspend fun backspace(): String { calls.add("backspace"); return backspaceStatus }
+        override suspend fun pressKeyCode(keyCode: Int): Boolean { calls.add("key($keyCode)"); return keyCodeResult }
+        override suspend fun performHotkey(chord: String): String { calls.add("hotkey($chord)"); return hotkeyStatus }
+    }
+
+    private val geo = ScreenGeometry(physW = 1440, physH = 3168, videoW = 480, videoH = 1056, rotation = 0)
+
+    private fun newExecutor(
+        backendProvider: () -> InputBackend?,
+        overlayBounds: () -> ScreenBounds? = { null },
+        onAfterAction: () -> Unit = {},
+        onStopCommand: () -> Unit = {},
+        sleeper: suspend (Long) -> Unit = {},
+        canDispatchPhysical: () -> Boolean = { true },
+        frame: () -> ScrollSample? = { null },
+    ): CommandExecutor {
+        var now = 1_000L
+        return CommandExecutor(
+            geometryProvider = { geo },
+            overlayBoundsProvider = overlayBounds,
+            backendProvider = backendProvider,
+            appLauncher = { AppLauncher.NOT_FOUND },
+            onAfterAction = onAfterAction,
+            onStopCommand = onStopCommand,
+            elapsedClock = { now },
+            wallClock = { 1_797_900_000_000L },
+            sleeper = {
+                sleeper(it)
+                now += it
+            },
+            canDispatchPhysical = canDispatchPhysical,
+            frame = frame,
+        )
+    }
+
+    private fun update(id: String, json: String, ntpMs: Long? = null): RemoteCommandUpdate =
+        RemoteCommandUpdate(id, "ready", ntpMs, JSONObject(json))
+
+    private fun picture(level: Byte) = ScrollFrame(
+        geo.videoW, geo.videoH, geo.rotation, ByteArray(ScrollFrame.COLS * ScrollFrame.ROWS) { level },
+    )
+
+    @Test
+    fun unchangedScrollRetriesOnceAndSuppressesLargerFollowUp() = runBlocking {
+        val backend = FakeBackend()
+        val reused = picture(18)
+        var seq = 0L
+        val ex = newExecutor({ backend }, frame = { ScrollSample(++seq, reused) })
+        val batch = ex.executeBatch(
+            listOf(
+                update("down", """{"type":"computer.scroll","x":240,"y":800,"dy":400}"""),
+                update("larger", """{"type":"computer.scroll","x":240,"y":800,"dy":1000}"""),
+                update("up", """{"type":"computer.scroll","x":240,"y":400,"dy":-90}"""),
+            ),
+            receivedAtMs = 0L,
+        )
+        assertEquals(listOf("failed", "failed", "succeeded"), batch.results.map { it.getString("status") })
+        assertEquals(3, backend.calls.size)
+        assertTrue(backend.calls.all { it.startsWith("swipe(") })
+    }
+
+    @Test
+    fun noFreshSampleFailsAndSuppressesEscalationWithoutRetry() = runBlocking {
+        val backend = FakeBackend()
+        val stale = ScrollSample(1, picture(18))
+        val ex = newExecutor({ backend }, frame = { stale })
+        val batch = ex.executeBatch(
+            listOf(
+                update("down", """{"type":"computer.scroll","x":240,"y":800,"dy":400}"""),
+                update("again", """{"type":"computer.scroll","x":240,"y":800,"dy":820}"""),
+            ), 0L,
+        )
+        assertEquals(listOf("failed", "failed"), batch.results.map { it.getString("status") })
+        assertEquals(1, backend.calls.size)
+    }
+
+    @Test
+    fun swipeIsInputCommandAndCallsBackend() = runBlocking {
+        // 0.3.24 аудит зоны C (DEF-2): computer.swipe раньше отсутствовал в
+        // INPUT_COMMANDS и ветках — модель получала unsupported_command.
+        val backend = FakeBackend()
+        var seq = 0L
+        val ex = newExecutor({ backend }, frame = { ScrollSample(++seq, picture(18)) })
+        val batch = ex.executeBatch(
+            listOf(update("sw", """{"type":"computer.swipe","x":240,"y":800,"dy":300,"durationMs":250}""")),
+            0L,
+        )
+        assertEquals("succeeded", batch.results.single().getString("status"))
+        assertTrue(backend.calls.any { it.startsWith("swipe(") })
+        // Нулевой сдвиг — честный noop без жеста.
+        val noop = ex.executeBatch(
+            listOf(update("noop", """{"type":"computer.swipe","x":240,"y":800}""")), 0L,
+        )
+        assertEquals("succeeded", noop.results.single().getString("status"))
+    }
+
+    @Test
+    fun stopDuringSettleInterruptsBeforeRetry() = runBlocking {
+        val backend = FakeBackend()
+        lateinit var ex: CommandExecutor
+        var elapsed = 0L
+        ex = newExecutor(
+            { backend },
+            frame = { ScrollSample(elapsed, picture(18)) },
+            sleeper = { elapsed += it; ex.interruptScroll() },
+        )
+        val batch = ex.executeBatch(
+            listOf(update("down", """{"type":"computer.scroll","x":240,"y":800,"dy":400}""")), 0L,
+        )
+        assertEquals("failed", batch.results.single().getString("status"))
+        assertEquals(38L, elapsed)
+        assertEquals(1, backend.calls.size)
+        assertTrue(ex.executeBatch(listOf(update("stop", """{"type":"computer.stop"}""")), 0L).stopRequested)
+    }
+
+    @Test
+    fun interruptedScrollSkipsClickAndTextButAllowsTheNextBatch() = runBlocking {
+        val backend = FakeBackend()
+        lateinit var ex: CommandExecutor
+        ex = newExecutor(
+            { backend },
+            frame = { ScrollSample(1, picture(18)) },
+            sleeper = { ex.interruptScroll() },
+        )
+        val click = update("tap", """{"type":"computer.click","x":240,"y":500}""")
+        val batch = ex.executeBatch(
+            listOf(
+                update("down", """{"type":"computer.scroll","x":240,"y":800,"dy":400}"""),
+                click,
+                update("type", """{"type":"computer.text","text":"draft"}"""),
+            ), 0L,
+        )
+        assertEquals(listOf("down", "tap", "type"), batch.results.map { it.getString("command_id") })
+        assertTrue(batch.results.all { it.getString("status") == "failed" })
+        assertTrue(backend.calls.single().startsWith("swipe("))
+        assertEquals("succeeded", ex.executeBatch(listOf(click), 0L).results.single().getString("status"))
+        assertTrue(backend.calls.last().startsWith("tap("))
+    }
+
+    @Test
+    fun interruptDuringGestureStillProcessesStopAndHangup() = runBlocking {
+        for (terminal in listOf("computer.stop", "computer.hangup")) {
+            val backend = FakeBackend()
+            val ex = newExecutor({ backend })
+            backend.onSwipe = ex::interruptScroll
+            val batch = ex.executeBatch(
+                listOf(
+                    update("down", """{"type":"computer.scroll","x":240,"y":800,"dy":400}"""),
+                    update("tap", """{"type":"computer.click","x":240,"y":500}"""),
+                    update("end", """{"type":"$terminal"}"""),
+                ), 0L,
+            )
+            assertTrue(backend.calls.single().startsWith("swipe("))
+            assertEquals("failed", batch.results[1].getString("status"))
+            assertEquals("succeeded", batch.results[2].getString("status"))
+            assertEquals(terminal == "computer.stop", batch.stopRequested)
+            assertEquals(terminal == "computer.hangup", batch.hangupRequested)
+        }
+    }
+
+    @Test
+    fun lateHorizontalLoadCompletesWithoutASecondTouch() = runBlocking {
+        val backend = FakeBackend()
+        var elapsed = 0L
+        val ex = newExecutor(
+            { backend },
+            frame = { ScrollSample(elapsed, picture(if (elapsed < 550L) 20 else 120)) },
+            sleeper = { elapsed += it },
+        )
+        val batch = ex.executeBatch(
+            listOf(update("right", """{"type":"computer.scroll","x":400,"y":550,"dx":280}""")),
+            receivedAtMs = 0L,
+        )
+        assertEquals("succeeded", batch.results.single().getString("status"))
+        assertTrue(elapsed in 705L..949L)
+        assertEquals(1, backend.calls.size)
+    }
+
+    @Test
+    fun oppoTextThenEnterDoesNotReportFalseSuccessWhenUnhandled() = runBlocking {
+        val backend = FakeBackend().apply {
+            textStatus = InputStatus.ACTION_SET_TEXT
+            enterStatus = InputStatus.UNHANDLED
+        }
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            onAfterAction = { afterActions++ },
+        )
+        val batch = ex.executeBatch(
+            listOf(
+                update("c_text", """{"type":"computer.text","text":"query"}"""),
+                update("c_enter", """{"type":"computer.press","key":"ENTER"}"""),
+            ),
+            receivedAtMs = 0L,
+        )
+        assertEquals("succeeded", batch.results[0].getString("status"))
+        assertFalse(batch.results[0].has("code"))
+        assertEquals("failed", batch.results[1].getString("status"))
+        assertEquals("enter_not_handled", batch.results[1].getString("code"))
+        assertEquals(1, batch.physicalActions)
+        assertEquals(1, afterActions)
+
+        backend.enterStatus = InputStatus.NO_INPUT_TARGET
+        val noTarget = ex.executeBatch(listOf(update("c_enter_2", """{"type":"computer.press","key":"ENTER"}""")), 0L)
+        assertEquals("failed", noTarget.results[0].getString("status"))
+        assertEquals("no_input_target", noTarget.results[0].getString("code"))
+        assertEquals(0, noTarget.physicalActions)
+        assertEquals(1, afterActions)
+    }
+
+    @Test
+    fun enterSucceedsExactlyOnceWhenAccessibilityNodeHandlesImeEnter() = runBlocking {
+        val backend = FakeBackend().apply { enterStatus = InputStatus.NODE_IME_ENTER }
+        val ex = newExecutor(backendProvider = { backend })
+        val batch = ex.executeBatch(listOf(update("c_enter", """{"type":"computer.press","key":"enter"}""")), 0L)
+        assertEquals("succeeded", batch.results[0].getString("status"))
+        assertFalse(batch.results[0].has("code"))
+        assertEquals(1, batch.physicalActions)
+        assertEquals(listOf("enter"), backend.calls)
+        assertTrue(CommandExecutor.isPhysicalCommand(JSONObject("""{"type":"computer.press","key":"NUMPAD_ENTER"}""")))
+    }
+
+    @Test
+    fun mappedKeysNeverMaskBackendFailureAsSucceeded() = runBlocking {
+        val backend = FakeBackend().apply {
+            backspaceStatus = InputStatus.NO_INPUT_TARGET
+            textStatus = InputStatus.NO_INPUT_TARGET
+            keyCodeResult = false
+            globalResult = false
+        }
+        val ex = newExecutor(backendProvider = { backend })
+        val keys = listOf(
+            "DELETE" to "no_input_target",
+            "SPACE" to "no_input_target",
+            "TAB" to "key_not_handled",
+            "ARROW_UP" to "key_not_handled",
+            "ARROW_DOWN" to "key_not_handled",
+            "ARROW_LEFT" to "key_not_handled",
+            "ARROW_RIGHT" to "key_not_handled",
+            "a" to "no_input_target",
+            "BACK" to "global_back_failed",
+            "HOME" to "global_home_failed",
+        )
+        val batch = ex.executeBatch(
+            keys.mapIndexed { i, (key, _) -> update("k_$i", JSONObject().put("type", "computer.press").put("key", key).toString()) },
+            0L,
+        )
+        for ((i, pair) in keys.withIndex()) {
+            assertEquals("key=${pair.first}", "failed", batch.results[i].getString("status"))
+            assertEquals("key=${pair.first}", pair.second, batch.results[i].getString("code"))
+        }
+        assertEquals(0, batch.physicalActions)
+    }
+
+    @Test
+    fun pureDisplayCommandsSucceedWithoutAccessibilityOrFrameNudge() = runBlocking {
+        var backendQueries = 0
+        var afterActions = 0
+        var stopCalls = 0
+        var sleptMs = 0L
+        val ex = newExecutor(
+            backendProvider = { backendQueries++; null },
+            onAfterAction = { afterActions++ },
+            onStopCommand = { stopCalls++ },
+            sleeper = { sleptMs += it },
+        )
+        val displayCommands = listOf(
+            """{"type":"computer.move","x":120,"y":300}""",
+            """{"type":"computer.wait"}""",
+            """{"type":"computer.text","text":""}""",
+            """{"type":"computer.press","key":"shift"}""",
+        )
+        for ((i, raw) in displayCommands.withIndex()) {
+            val cmd = JSONObject(raw)
+            assertFalse(raw, CommandExecutor.isPhysicalCommand(cmd))
+            val batch = ex.executeBatch(listOf(update("d_$i", raw)), 0L)
+            assertEquals(raw, "succeeded", batch.results[0].getString("status"))
+            assertFalse(batch.results[0].has("code"))
+            assertEquals(0, batch.physicalActions)
+        }
+        val idleRelease = JSONObject("""{"type":"computer.release"}""")
+        assertTrue(CommandExecutor.isPhysicalCommand(idleRelease))
+        val releaseBatch = ex.executeBatch(listOf(update("d_release", idleRelease.toString())), 0L)
+        assertEquals("succeeded", releaseBatch.results[0].getString("status"))
+        assertEquals(0, releaseBatch.physicalActions)
+        assertEquals(0, backendQueries)
+        assertEquals(0, afterActions)
+
+        val sleepAndStop = ex.executeBatch(
+            listOf(
+                update("s_1", """{"type":"computer.sleep","ms":25}"""),
+                update("s_2", """{"type":"computer.stop"}"""),
+            ),
+            0L,
+        )
+        assertTrue(sleepAndStop.stopRequested)
+        assertEquals(25L, sleptMs)
+        assertEquals(1, stopCalls)
+        assertEquals(0, backendQueries)
+        assertEquals(0, afterActions)
+    }
+
+    @Test
+    fun clickOnOwnOverlayIsIgnoredWithoutDispatchingTouch() = runBlocking {
+        val backend = FakeBackend()
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            overlayBounds = { ScreenBounds(700, 1500, 760, 1560) },
+            onAfterAction = { afterActions++ },
+        )
+        val batch = ex.executeBatch(
+            listOf(update("c_overlay", """{"type":"computer.click","x":240,"y":510,"button":"left"}""")),
+            0L,
+        )
+        assertEquals("succeeded", batch.results[0].getString("status"))
+        assertEquals(1L, ex.overlayClicksIgnored.get())
+        assertTrue(backend.calls.isEmpty())
+        assertEquals(0, batch.physicalActions)
+        assertEquals(0, afterActions)
+    }
+
+    @Test
+    fun sessionControlsGuardInputWithoutChangingStreamedLabelNegotiation() = runBlocking {
+        val session = SkydiveApi.buildHandshakeBody("offer", marks = true).getJSONObject("session")
+        val computer = session.getJSONObject("computer")
+        assertEquals(MarkProtocol.types, computer.getJSONObject("drawing").getJSONArray("supported").toList())
+        assertEquals(listOf("label_text"), computer.getJSONArray("previews").toList())
+        assertTrue(session.getString("context").contains("computer.label"))
+        assertFalse(session.getString("context").contains("computer.ink"))
+
+        val stream = MarkStream()
+        stream.preview(JSONObject("""{"op":"begin","command_id":"a","command_type":"computer.label"}"""))
+        val draft = stream.preview(JSONObject("""{"op":"delta","command_id":"a","append":"你"}"""))!!
+        val rendered = mutableListOf<JSONObject>()
+        val backend = FakeBackend()
+        val executor = CommandExecutor(
+            geometryProvider = { geo },
+            overlayBoundsProvider = { ScreenBounds(700, 1500, 760, 1560) },
+            backendProvider = { backend },
+            elapsedClock = { 1L },
+            renderMark = { id, command -> rendered.add(stream.ready(id, command)!!) },
+        )
+        val batch = executor.executeBatch(listOf(
+            update("a", """{"type":"computer.label","text":"你好","at":[240,510]}"""),
+            update("b", """{"type":"computer.click","x":240,"y":510}"""),
+            update("c", """{"type":"computer.ink"}"""),
+            update("d", """{"type":"computer.clear"}"""),
+        ), 0L)
+        assertEquals(listOf("succeeded", "succeeded", "failed", "succeeded"), batch.results.map { it.getString("status") })
+        assertEquals("unsupported_drawing", batch.results[2].getString("code"))
+        assertEquals(listOf("a", "d"), rendered.map { it.getString("id") })
+        assertEquals(draft.getString("id"), rendered.first().getString("remove"))
+        assertEquals("你好", rendered.first().getJSONObject("cmd").getString("text"))
+        assertEquals(1L, executor.overlayClicksIgnored.get())
+        assertTrue(backend.calls.isEmpty())
+    }
+
+    @Test
+    fun touchGuardUsesTheActualStartOfEachGesture() = runBlocking {
+        val gestures = listOf(
+            update("hold", """{"type":"computer.long_press","x":240,"y":510,"ms":800}"""),
+            update("scroll", """{"type":"computer.scroll","x":240,"y":510,"dy":100}"""),
+            update("fling", """{"type":"computer.fling","x":240,"y":510,"dy":-200}"""),
+            update("pinch", """{"type":"computer.pinch","x":240,"y":510,"span":120}"""),
+        )
+        // Pinch starts at (360,1530) and (1080,1530), not at the cursor (720,1530).
+        val cases = listOf(
+            null to listOf("tap(720,1530,800)", "swipe(2,222)", "swipe(9,160)", "pinch"),
+            ScreenBounds(700, 1500, 760, 1560) to listOf("pinch"),
+            ScreenBounds(340, 1500, 380, 1560) to emptyList(),
+            ScreenBounds(1060, 1500, 1100, 1560) to emptyList(),
+        )
+        for ((bounds, expectedCalls) in cases) {
+            val backend = FakeBackend()
+            val ex = newExecutor(backendProvider = { backend }, overlayBounds = { bounds })
+            val updates = if (expectedCalls.isEmpty()) gestures.takeLast(1) else gestures
+            val batch = ex.executeBatch(updates, 0L)
+            assertTrue(batch.results.all { it.getString("status") == "succeeded" })
+            assertEquals(expectedCalls, backend.calls)
+            assertEquals(expectedCalls.size, batch.physicalActions)
+            assertEquals((updates.size - expectedCalls.size).toLong(), ex.overlayClicksIgnored.get())
+        }
+    }
+
+    @Test
+    fun scrollChecksTheClampedStartRatherThanTheRawCursor() = runBlocking {
+        val backend = FakeBackend()
+        // The cursor is at x=0, but the gesture starts 6% inside the 1440px screen.
+        val ex = newExecutor({ backend }, overlayBounds = { ScreenBounds(80, 1500, 100, 1560) })
+        val result = ex.executeBatch(
+            listOf(update("edge", """{"type":"computer.scroll","x":0,"y":510,"dy":200}""")), 0L,
+        )
+        assertEquals("succeeded", result.results.single().getString("status"))
+        assertEquals(0, result.physicalActions)
+        assertEquals(1L, ex.overlayClicksIgnored.get())
+        assertTrue(backend.calls.isEmpty())
+    }
+
+    @Test
+    fun scrollRetryRechecksThePanelAfterItExpands() = runBlocking {
+        val backend = FakeBackend()
+        val image = picture(18)
+        var seq = 0L
+        var panel = ScreenBounds(700, 1400, 760, 1480)
+        val ex = newExecutor(
+            { backend },
+            overlayBounds = { panel },
+            sleeper = { panel = ScreenBounds(700, 1400, 760, 1600) },
+            frame = { ScrollSample(++seq, image) },
+        )
+        val result = ex.executeBatch(
+            listOf(update("down", """{"type":"computer.scroll","x":240,"y":510,"dy":200}""")), 0L,
+        )
+        assertEquals("succeeded", result.results.single().getString("status"))
+        assertEquals(1, backend.calls.size)
+        assertEquals(1, result.physicalActions)
+        assertEquals(1L, ex.overlayClicksIgnored.get())
+    }
+
+    @Test
+    fun interruptedScrollDoesNotRenderTheRemainingCaption() = runBlocking {
+        val backend = FakeBackend()
+        val rendered = mutableListOf<String>()
+        val ex = CommandExecutor(
+            geometryProvider = { geo },
+            overlayBoundsProvider = { null },
+            backendProvider = { backend },
+            elapsedClock = { 1L },
+            renderMark = { id, _ -> rendered.add(id) },
+        )
+        backend.onSwipe = ex::interruptScroll
+        val result = ex.executeBatch(listOf(
+            update("scroll", """{"type":"computer.scroll","x":240,"y":510,"dy":200}"""),
+            update("caption", """{"type":"computer.label","text":"上一轮的字幕"}"""),
+        ), 0L)
+        assertEquals("failed", result.results.last().getString("status"))
+        assertTrue(rendered.isEmpty())
+    }
+
+    @Test
+    fun closedGateRejectsImmediatelyWithoutWaitingOrReplayingAfterRecovery() = runBlocking {
+        val backend = FakeBackend()
+        var gateOpen = false
+        var slept = 0L
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            onAfterAction = { afterActions++ },
+            sleeper = { slept += it },
+            canDispatchPhysical = { gateOpen },
+        )
+        val rejected = ex.executeBatch(listOf(update("c_during_outage", """{"type":"computer.press","key":"HOME"}""")), 0L)
+        assertEquals("failed", rejected.results[0].getString("status"))
+        assertEquals("accessibility_not_connected", rejected.results[0].getString("code"))
+        assertEquals(0L, slept)
+        assertEquals(0, rejected.physicalActions)
+        assertTrue(backend.calls.isEmpty())
+
+        gateOpen = true
+        assertEquals(0, ex.actionsExecuted.get())
+        val fresh = ex.executeBatch(listOf(update("c_after_recovery", """{"type":"computer.press","key":"HOME"}""")), 0L)
+        assertEquals("succeeded", fresh.results[0].getString("status"))
+        assertEquals(listOf("home"), backend.calls)
+        assertEquals(1L, ex.actionsExecuted.get())
+        assertEquals(1, afterActions)
+    }
+
+    @Test
+    fun midBatchOutageStopsRemainingPhysicalCommandsWithoutReplay() = runBlocking {
+        val backend = FakeBackend()
+        var gateOpen = true
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            onAfterAction = { afterActions++ },
+            sleeper = { gateOpen = false },
+            canDispatchPhysical = { gateOpen },
+        )
+        val batch = ex.executeBatch(
+            listOf(
+                update("s_sleep", """{"type":"computer.sleep","ms":40}"""),
+                update("s_click", """{"type":"computer.click","x":100,"y":200}"""),
+                update("s_enter", """{"type":"computer.press","key":"ENTER"}"""),
+            ),
+            0L,
+        )
+        assertEquals("succeeded", batch.results[0].getString("status"))
+        assertEquals("failed", batch.results[1].getString("status"))
+        assertEquals("accessibility_not_connected", batch.results[1].getString("code"))
+        assertEquals("failed", batch.results[2].getString("status"))
+        assertEquals("accessibility_not_connected", batch.results[2].getString("code"))
+        assertEquals(0, batch.physicalActions)
+        assertTrue(backend.calls.isEmpty())
+        assertEquals(0, afterActions)
+    }
+
+    @Test
+    fun stopDuringGraceBlocksLateRebindFromDispatchingActions() = runBlocking {
+        val backend = FakeBackend()
+        val guard = com.skyphone.overlay.service.SessionHealthGuard(graceMs = 3_000L)
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            onAfterAction = { afterActions++ },
+            canDispatchPhysical = { guard.canDispatchPhysical },
+        )
+        guard.observe(connected = false, enabledInSettings = true, nowMs = 100L)
+        guard.stop()
+        guard.observe(connected = true, enabledInSettings = true, nowMs = 300L)
+
+        val batch = ex.executeBatch(
+            listOf(
+                update("late_tap", """{"type":"computer.click","x":100,"y":200}"""),
+                update("late_home", """{"type":"computer.press","key":"HOME"}"""),
+            ),
+            0L,
+        )
+        for (r in batch.results) {
+            assertEquals("failed", r.getString("status"))
+            assertEquals("accessibility_not_connected", r.getString("code"))
+        }
+        assertEquals(0, batch.physicalActions)
+        assertTrue(backend.calls.isEmpty())
+        assertEquals(0, afterActions)
+    }
+
+    @Test
+    fun unexpectedBackendFailureReturnsFailedReceiptAndKeepsBatchAlive() = runBlocking {
+        val backend = FakeBackend()
+        var failNext = true
+        val ex = newExecutor(
+            backendProvider = {
+                if (failNext) {
+                    failNext = false
+                    throw IllegalStateException("binder died")
+                }
+                backend
+            },
+        )
+        val batch = ex.executeBatch(
+            listOf(
+                update("c_err", """{"type":"computer.press","key":"ENTER"}"""),
+                update("c_ok", """{"type":"computer.press","key":"HOME"}"""),
+            ),
+            0L,
+        )
+        assertEquals("failed", batch.results[0].getString("status"))
+        assertEquals("execution_exception", batch.results[0].getString("code"))
+        assertEquals("succeeded", batch.results[1].getString("status"))
+        assertEquals(1, batch.physicalActions)
+    }
+
+    @Test
+    fun ntpFrameAgeConvertsEpochAndIgnoresZeroSentinel() {
+        val nowUnixMs = 1_797_900_000_000L
+        val captureNtpMs = (nowUnixMs - 2047L) + CommandExecutor.NTP_UNIX_EPOCH_OFFSET_MS
+        assertEquals(2047L, CommandExecutor.frameAgeMs(captureNtpMs, nowUnixMs))
+        assertNull(CommandExecutor.frameAgeMs(0L, nowUnixMs))
+        assertNull(CommandExecutor.frameAgeMs(null, nowUnixMs))
+    }
+
+    @Test
+    fun holdAndSymbolicHotkeysTrackModifiersWithoutTouchingScreen() = runBlocking {
+        val backend = FakeBackend()
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            onAfterAction = { afterActions++ },
+        )
+        val first = ex.executeBatch(
+            listOf(
+                update("h1", """{"type":"computer.hold","key":"LEFT_CTRL"}"""),
+                update("s1", """{"type":"computer.hotkey","name":"select_all"}"""),
+                update("c1", """{"type":"computer.hotkey","name":"copy"}"""),
+            ),
+            0L,
+        )
+        for (r in first.results) {
+            assertEquals("succeeded", r.getString("status"))
+        }
+        assertEquals(listOf("ctrl"), first.heldModifiers)
+        assertFalse(CommandExecutor.isPhysicalCommand(JSONObject("""{"type":"computer.hold","key":"ctrl"}""")))
+        assertTrue(CommandExecutor.isPhysicalCommand(JSONObject("""{"type":"computer.hotkey","name":"copy"}""")))
+        assertTrue(CommandExecutor.isPhysicalCommand(JSONObject("""{"type":"computer.hold","key":"left"}""")))
+
+        val second = ex.executeBatch(
+            listOf(
+                update("p1", """{"type":"computer.hotkey","name":"paste"}"""),
+                update("u1", """{"type":"computer.hotkey","name":"undo"}"""),
+                update("h2", """{"type":"computer.hold","key":"shift"}"""),
+                update("u2", """{"type":"computer.hotkey","name":"undo"}"""),
+                update("r1", """{"type":"computer.release"}"""),
+                update("r2", """{"type":"computer.hotkey","name":"redo"}"""),
+            ),
+            0L,
+        )
+        for (r in second.results) {
+            assertEquals("succeeded", r.getString("status"))
+        }
+        assertTrue(second.heldModifiers.isEmpty())
+        assertEquals(
+            listOf("hotkey(ctrl+a)", "hotkey(ctrl+c)", "hotkey(ctrl+v)", "hotkey(ctrl+z)", "hotkey(ctrl+shift+z)", "hotkey(ctrl+shift+z)"),
+            backend.calls,
+        )
+        assertEquals(6, first.physicalActions + second.physicalActions)
+        assertEquals(2, afterActions)
+    }
+
+    @Test
+    fun invalidModifierTransitionsAndUnknownKeysReturnFailedReceipts() = runBlocking {
+        val backend = FakeBackend().apply { hotkeyStatus = InputStatus.UNHANDLED }
+        val ex = newExecutor(backendProvider = { backend })
+        val batch = ex.executeBatch(
+            listOf(
+                update("h1", """{"type":"computer.hold","key":"ctrl"}"""),
+                update("h_dup", """{"type":"computer.hold","key":"control"}"""),
+                update("r_unheld", """{"type":"computer.release","key":"shift"}"""),
+                update("h_amb", """{"type":"computer.hold","key":"alt","button":"left"}"""),
+                update("k_amb", """{"type":"computer.hotkey","name":"copy","key":"c"}"""),
+                update("k_unknown", """{"type":"computer.hotkey","name":"format_disk"}"""),
+                update("k_handled_false", """{"type":"computer.hotkey","name":"paste"}"""),
+                update("p_chord", """{"type":"computer.press","key":"f13"}"""),
+                update("r_ok", """{"type":"computer.release","key":"ctrl"}"""),
+                update("p_unknown", """{"type":"computer.press","key":"f13"}"""),
+            ),
+            0L,
+        )
+        val byId = batch.results.associateBy { it.getString("command_id") }
+        assertEquals("succeeded", byId.getValue("h1").getString("status"))
+        assertEquals("invalid_modifier_transition", byId.getValue("h_dup").getString("code"))
+        assertEquals("invalid_modifier_transition", byId.getValue("r_unheld").getString("code"))
+        assertEquals("ambiguous_key_change", byId.getValue("h_amb").getString("code"))
+        assertEquals("ambiguous_key_command", byId.getValue("k_amb").getString("code"))
+        assertEquals("unsupported_hotkey", byId.getValue("k_unknown").getString("code"))
+        assertEquals("unhandled", byId.getValue("k_handled_false").getString("code"))
+        assertEquals("unsupported_hotkey", byId.getValue("p_chord").getString("code"))
+        assertEquals("succeeded", byId.getValue("r_ok").getString("status"))
+        assertEquals("unsupported_key", byId.getValue("p_unknown").getString("code"))
+        assertTrue(batch.heldModifiers.isEmpty())
+        assertEquals(listOf("hotkey(ctrl+v)"), backend.calls)
+    }
+
+    @Test
+    fun expiredModifierHoldIsReleasedAndFailsDependentHotkey() = runBlocking {
+        val backend = FakeBackend()
+        val ex = newExecutor(
+            backendProvider = { backend },
+            sleeper = {},
+        )
+        val holdBatch = ex.executeBatch(
+            listOf(
+                update("h1", """{"type":"computer.hold","key":"ctrl"}"""),
+                update("s1", """{"type":"computer.sleep","ms":10001}"""),
+                update("k1", """{"type":"computer.hotkey","name":"select_all"}"""),
+                update("r1", """{"type":"computer.release","key":"ctrl"}"""),
+            ),
+            0L,
+        )
+        assertEquals("succeeded", holdBatch.results[0].getString("status"))
+        assertEquals("succeeded", holdBatch.results[1].getString("status"))
+        assertEquals("modifier_hold_expired", holdBatch.results[2].getString("code"))
+        assertEquals("invalid_modifier_transition", holdBatch.results[3].getString("code"))
+        assertTrue(holdBatch.heldModifiers.isEmpty())
+        assertTrue(backend.calls.isEmpty())
+    }
+
+    @Test
+    fun hangupEndsBatchWithoutCallingStopCommandOrDispatchingFurtherActions() = runBlocking {
+        val backend = FakeBackend()
+        var stopCalls = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            onStopCommand = { stopCalls++ },
+        )
+        val batch = ex.executeBatch(
+            listOf(
+                update("c1", """{"type":"computer.click","x":100,"y":200}"""),
+                update("bye", """{"type":"computer.hangup"}"""),
+                update("c2", """{"type":"computer.click","x":300,"y":400}"""),
+            ),
+            0L,
+        )
+        assertTrue(batch.hangupRequested)
+        assertFalse(batch.stopRequested)
+        assertEquals(0, stopCalls)
+        assertEquals("succeeded", batch.results[0].getString("status"))
+        assertEquals("succeeded", batch.results[1].getString("status"))
+        assertEquals("failed", batch.results[2].getString("status"))
+        assertEquals("session_hung_up", batch.results[2].getString("code"))
+        assertEquals(1, batch.physicalActions)
+        assertEquals(listOf("tap(300,600,60)"), backend.calls)
+    }
+
+    @Test
+    fun tapTextReportsBackendOutcomeHonestlyAndGuardsOwnOverlay() = runBlocking {
+        val backend = FakeBackend()
+        val overlay = ScreenBounds(700, 1500, 760, 1560)
+        var afterActions = 0
+        val ex = newExecutor(
+            backendProvider = { backend },
+            overlayBounds = { overlay },
+            onAfterAction = { afterActions++ },
+        )
+        assertTrue(CommandExecutor.isPhysicalCommand(JSONObject("""{"type":"computer.tap_text","text":"Send"}""")))
+        val ok = ex.executeBatch(
+            listOf(
+                update("t1", """{"type":"computer.tap_text","text":"Send"}"""),
+                update("t2", """{"type":"computer.click_text","text":"取消"}"""),
+            ),
+            0L,
+        )
+        assertEquals(listOf("succeeded", "succeeded"), ok.results.map { it.getString("status") })
+        assertEquals(2, ok.physicalActions)
+        assertEquals(1, afterActions)
+        assertEquals(overlay, backend.lastAvoid)
+
+        backend.tapTextStatus = InputStatus.ELEMENT_NOT_FOUND
+        val missing = ex.executeBatch(
+            listOf(
+                update("t3", """{"type":"computer.tap_text","text":"Missing"}"""),
+                update("t4", """{"type":"computer.tap_text","text":"  "}"""),
+            ),
+            0L,
+        )
+        assertEquals(listOf("element_not_found", "element_not_found"), missing.results.map { it.getString("code") })
+        assertEquals(0, missing.physicalActions)
+
+        backend.tapTextStatus = InputStatus.IGNORED_OVERLAY
+        val guarded = ex.executeBatch(listOf(update("t5", """{"type":"computer.tap_text","text":"停止"}""")), 0L)
+        assertEquals("succeeded", guarded.results.single().getString("status"))
+        assertEquals(1L, ex.overlayClicksIgnored.get())
+        assertEquals(0, guarded.physicalActions)
+
+        backend.tapTextStatus = InputStatus.NO_INPUT_TARGET
+        val disconnected = ex.executeBatch(listOf(update("t6", """{"type":"computer.tap_text","text":"Send"}""")), 0L)
+        assertEquals("accessibility_not_connected", disconnected.results.single().getString("code"))
+    }
+
+    @Test
+    fun scrollPassesKeyboardTopIntoPlanSoSwipesStayAboveIme() = runBlocking {
+        val backend = FakeBackend().apply { keyboardTopPx = 1900f }
+        var recorded = listOf<Pair<Float, Float>>()
+        val recording = object : InputBackend by backend {
+            override suspend fun scroll(points: List<Pair<Float, Float>>, durationMs: Long): Boolean {
+                recorded = points
+                return true
+            }
+        }
+        val ex = newExecutor({ recording })
+        val batch = ex.executeBatch(
+            listOf(update("s_ime", """{"type":"computer.scroll","x":240,"y":950,"dy":400}""")),
+            0L,
+        )
+        assertEquals("succeeded", batch.results.single().getString("status"))
+        assertTrue(recorded.isNotEmpty() && recorded.all { it.second <= 1900f })
+
+        backend.keyboardTopPx = 100f
+        val blocked = ex.executeBatch(
+            listOf(update("s_full", """{"type":"computer.scroll","x":240,"y":950,"dy":400}""")),
+            0L,
+        )
+        // 0.3.27: клавиатура закрывает весь экран — план скролла невозможен,
+        // это честный FAIL, а не ложный succeeded-noop (лог 004933 ×8).
+        assertEquals("failed", blocked.results.single().getString("status"))
+        assertEquals("execution_failed", blocked.results.single().getString("code"))
+        assertEquals(0, blocked.physicalActions)
+    }
+
+    // 0.3.27 (лог 004933 ×8): computer.scroll без dx/dy — ScrollPlan.create
+    // возвращает null, скролла не было. Раньше это был ok («scroll_noop»)
+    // и модель крутила вхолостую; теперь честный FAIL.
+    @Test
+    fun scrollWithoutDeltaIsFailureNotNoopSuccess() = runBlocking {
+        val backend = FakeBackend()
+        val ex = newExecutor({ backend })
+        val batch = ex.executeBatch(
+            listOf(update("s_noop", """{"type":"computer.scroll","x":240,"y":950}""")),
+            0L,
+        )
+        assertEquals("failed", batch.results.single().getString("status"))
+        assertEquals("execution_failed", batch.results.single().getString("code"))
+        assertEquals(0, batch.physicalActions)
+    }
+}
