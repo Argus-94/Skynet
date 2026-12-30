@@ -1,3 +1,13 @@
+## Описание · Опис · Description
+
+**Русский.** Skynet (skyphone) — управление Android-телефоном голосом с помощью ИИ (ChatGPT Skydive): модель видит экран и выполняет касания, свайпы и запуск приложений по голосовым командам. На Android 13+ приложение работает автономно, без компьютера, USB и ADB; есть также CLI и десктопное приложение. Подробнее — ниже в этом README и в русской версии: [docs/readme/README_ru.md](docs/readme/README_ru.md).
+
+**Українська.** Skynet (skyphone) — керування Android-телефоном голосом за допомогою ШІ (ChatGPT Skydive): модель бачить екран і виконує дотики, свайпи та запуск застосунків за голосовими командами. На Android 13+ застосунок працює автономно, без комп’ютера, USB і ADB; є також CLI та десктопний застосунок. Докладніше — нижче в цьому README.
+
+**English.** Skynet (skyphone) controls an Android phone by voice with AI (ChatGPT Skydive): the model sees the screen and performs taps, swipes and app launches from voice commands. On Android 13+ the app runs standalone — no computer, USB or ADB required; a CLI and desktop app are also available. Full details are below in this README.
+
+---
+
 <div align="center">
 
 **English** · [简体中文](docs/readme/README_zh.md) · [日本語](docs/readme/README_ja.md) · [한국어](docs/readme/README_ko.md) · [Deutsch](docs/readme/README_de.md) · [Español](docs/readme/README_es.md) · [Français](docs/readme/README_fr.md) · [Русский](docs/readme/README_ru.md)
